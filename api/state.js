@@ -39,8 +39,9 @@ async function oddsFor(eventId) {
 // a lock, two phones saving at the same moment can wipe out each other's change.
 async function withLock(fn) {
   const token = String(Math.random()).slice(2);
-  for (let i = 0; i < 40; i++) {
-    const got = await redis(["SET", KEY + ":lock", token, "NX", "PX", "4000"]);
+  const until = Date.now() + 6000;
+  while (Date.now() < until) {
+    const got = await redis(["SET", KEY + ":lock", token, "NX", "PX", "3000"]);
     if (got.result === "OK") {
       try { return await fn(); }
       finally {
@@ -48,7 +49,7 @@ async function withLock(fn) {
         if (cur.result === token) await redis(["DEL", KEY + ":lock"]);
       }
     }
-    await new Promise(function(r){ setTimeout(r, 75 + Math.random() * 75); });
+    await new Promise(function(r){ setTimeout(r, 40 + Math.random() * 60); });
   }
   throw new Error("busy, try again");
 }
@@ -153,20 +154,24 @@ module.exports = async function handler(req, res) {
         for await (const c of req) chunks.push(c);
         body = JSON.parse(Buffer.concat(chunks).toString() || "{}");
       }
-      const { path, value } = body;
-      if (!path) return res.status(400).json({ ok: false, reason: "no path" });
+      // one write, or a batch of them applied together under one lock
+      const ops = Array.isArray(body.ops) ? body.ops : [{ path: body.path, value: body.value }];
+      if (!ops.length || ops.some(function(o){ return !o || !o.path; })) return res.status(400).json({ ok: false, reason: "no path" });
+      if (ops.length > 400) return res.status(400).json({ ok: false, reason: "too many" });
 
       return await withLock(async function(){
       const current = await redis(["GET", KEY]);
       const state = current.result ? JSON.parse(current.result) : {};
-      const parts = String(path).split(".");
-      let node = state;
-      for (let i = 0; i < parts.length - 1; i++) {
-        if (typeof node[parts[i]] !== "object" || node[parts[i]] === null) node[parts[i]] = {};
-        node = node[parts[i]];
-      }
-      if (value === null) delete node[parts[parts.length - 1]];
-      else node[parts[parts.length - 1]] = value;
+      ops.forEach(function(o){
+        const parts = String(o.path).split(".");
+        let node = state;
+        for (let i = 0; i < parts.length - 1; i++) {
+          if (typeof node[parts[i]] !== "object" || node[parts[i]] === null) node[parts[i]] = {};
+          node = node[parts[i]];
+        }
+        if (o.value === null) delete node[parts[parts.length - 1]];
+        else node[parts[parts.length - 1]] = o.value;
+      });
 
       await redis(["SET", KEY, JSON.stringify(state)]);
       return res.status(200).json({ ok: true, state });
