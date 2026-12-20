@@ -437,18 +437,41 @@ function applyLocal(path, value) {
   if (value === null) delete node[key]; else node[key] = value;
   return function revert(){ if (had === undefined) delete node[key]; else node[key] = had; };
 }
+// Send writes to the server. On a busy database (everyone opening at kickoff),
+// wait and retry a few times before calling it a failure.
+async function send(body) {
+  let last = "unknown";
+  for (let i = 0; i < 4; i++) {
+    const r = await fetch("/api/state", { method:"POST", headers:{"Content-Type":"application/json"},
+      body: JSON.stringify(body) });
+    const d = await r.json();
+    if (d.ok) return d;
+    last = d.reason || "unknown";
+    if (!/busy/i.test(last)) break;
+    await new Promise(function(res){ setTimeout(res, 400 + Math.random() * 600 + i * 500); });
+  }
+  return { ok:false, reason:last };
+}
 async function put(path, value) {
   if (S.demo) { applyLocal(path, value); return true; }
   const revert = applyLocal(path, value);   // show it immediately
   try {
-    const r = await fetch("/api/state", { method:"POST", headers:{"Content-Type":"application/json"},
-      body: JSON.stringify({ path:path, value:value }) });
-    const d = await r.json();
+    const d = await send({ path:path, value:value });
     if (!d.ok) { revert(); S.ok=false; S.why=d.reason||"unknown"; say("Not saved. " + S.why); render(); return false; }
     S.state = d.state; S.ok = true; S.why = ""; return true;
   } catch(e) {
     revert(); S.ok=false; S.why=String(e.message||e); say("Not saved. " + S.why); render(); return false;
   }
+}
+// Several writes in one trip, applied together.
+async function putMany(ops) {
+  if (!ops.length) return true;
+  if (S.demo) { ops.forEach(function(o){ applyLocal(o.path, o.value); }); return true; }
+  try {
+    const d = await send({ ops:ops });
+    if (!d.ok) { S.ok=false; S.why=d.reason||"unknown"; render(); return false; }
+    S.state = d.state; S.ok = true; S.why = ""; return true;
+  } catch(e) { S.ok=false; S.why=String(e.message||e); render(); return false; }
 }
 
 const LGS = () => ((S.state.lg||{})[S.lg]||{});
@@ -717,20 +740,19 @@ const autoOf  = w => ((LGS().auto||{})[S.weekKey]||{})[w] || {};
 async function autoPicks() {
   if (S.demo || !S.ok || !S.lg) return;
   const wk = S.weekKey, picks = (LGS().picks || {})[wk] || {};
-  let changed = false;
+  const ops = [];
   for (const g of S.games) {
     if (!pickLocked(g) || !g.fav) continue;
     for (const m of inPool()) {
       if ((picks[m.id] || {})[g.id]) continue;
-      const ok = await put(P("picks." + wk + "." + m.id + "." + g.id), g.fav);
-      if (!ok) continue;
-      await put(P("auto." + wk + "." + m.id + "." + g.id), true);
+      ops.push({ path:P("picks." + wk + "." + m.id + "." + g.id), value:g.fav });
+      ops.push({ path:P("auto." + wk + "." + m.id + "." + g.id), value:true });
       // an auto pick never carries a mortal lock: that is the price of not picking
-      if (((LGS().mlock || {})[wk] || {})[m.id] === g.id) await put(P("mlock." + wk + "." + m.id), null);
-      changed = true;
+      if (((LGS().mlock || {})[wk] || {})[m.id] === g.id) ops.push({ path:P("mlock." + wk + "." + m.id), value:null });
     }
   }
-  return changed;
+  if (!ops.length) return false;
+  return putMany(ops);
 }
 
 // ---- spread lock schedule ---------------------------------------------
