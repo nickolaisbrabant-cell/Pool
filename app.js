@@ -365,8 +365,15 @@ function demoSeed() {
 // ESPN sometimes drops the odds block once a game starts, so keep the line we saw
 const CLOSING = { "NE@SEA": { fav:"SEA", line:3 } };   // fallback for lines ESPN dropped
 
+// One spread per game, shared by both leagues. The shared copy wins; a league's
+// own older copy is only a fallback for weeks before the shared store existed.
+function savedLines(wk) {
+  const shared = ((S.state || {}).lines || {})[wk] || {};
+  const mine = (LGS().lines || {})[wk] || {};
+  return Object.assign({}, mine, shared);
+}
 function applyLines() {
-  const saved = (LGS().lines || {})[S.weekKey] || {};
+  const saved = savedLines(S.weekKey);
   const out = [];
   const toSave = [];
   (S.raw || []).forEach(function(g){
@@ -376,10 +383,15 @@ function applyLines() {
       // spread is locked for this game: keep the line we had, ignore ESPN moves
       g2.fav = saved[g2.id].fav;
       g2.line = saved[g2.id].line;
+    } else if (kicked(g2) && !saved[g2.id]) {
+      // game already started and we never caught a line: ESPN now shows an in-game
+      // number, which is not a spread anyone picked against. Leave it blank and let
+      // fillLines() fetch the real closing line instead.
+      g2.fav = null; g2.line = null;
     } else if (g2.fav && g2.line != null) {
       const known = saved[g2.id];
       if (!known || known.fav !== g2.fav || known.line !== g2.line) {
-        if (!linesFrozen || !known) toSave.push({ id:g2.id, fav:g2.fav, line:g2.line }); // first sighting after lock still gets pinned
+        if (!linesFrozen || !known) toSave.push({ id:g2.id, fav:g2.fav, line:g2.line }); // first sighting after the Saturday lock, before kickoff, still gets pinned
       }
     } else if (saved[g2.id]) {
       g2.fav = saved[g2.id].fav;
@@ -399,7 +411,7 @@ function applyLines() {
 
   if (toSave.length && S.ok && !S.demo && S.lg) {
     toSave.forEach(function(x){
-      put(P("lines." + S.weekKey + "." + x.id), { fav:x.fav, line:x.line });
+      put("lines." + S.weekKey + "." + x.id, { fav:x.fav, line:x.line });
     });
   }
 }
@@ -699,6 +711,27 @@ const inPool  = () => ROSTER().filter(function(m){
          Object.keys(picks).some(function(wk){ return Object.keys(picks[wk][m.id] || {}).length > 0; });
 });
 const kicked  = g => Date.now() >= new Date(g.kick).getTime();
+const autoOf  = w => ((LGS().auto||{})[S.weekKey]||{})[w] || {};
+// Forgot to pick? Once a game locks, anyone in the pool with no pick gets the favorite.
+// Written to the database so grading, the board and the export all see the same thing.
+async function autoPicks() {
+  if (S.demo || !S.ok || !S.lg) return;
+  const wk = S.weekKey, picks = (LGS().picks || {})[wk] || {};
+  let changed = false;
+  for (const g of S.games) {
+    if (!pickLocked(g) || !g.fav) continue;
+    for (const m of inPool()) {
+      if ((picks[m.id] || {})[g.id]) continue;
+      const ok = await put(P("picks." + wk + "." + m.id + "." + g.id), g.fav);
+      if (!ok) continue;
+      await put(P("auto." + wk + "." + m.id + "." + g.id), true);
+      // an auto pick never carries a mortal lock: that is the price of not picking
+      if (((LGS().mlock || {})[wk] || {})[m.id] === g.id) await put(P("mlock." + wk + "." + m.id), null);
+      changed = true;
+    }
+  }
+  return changed;
+}
 
 // ---- spread lock schedule ---------------------------------------------
 // Picks stay open until each game's own kickoff. Only the NUMBER locks:
@@ -789,7 +822,7 @@ async function fillLines() {
     ODDS_TRIED[g.id] = Date.now();
     const o = await fetchOdds(g.id, g.home);
     if (!o) continue;
-    await put(P("lines." + S.weekKey + "." + g.id), o);
+    await put("lines." + S.weekKey + "." + g.id, o);
     changed = true;
   }
   if (changed) applyLines();
@@ -818,6 +851,28 @@ async function restorePushes() {
   if (!ok) return;
   await put("lg.omw.lines.w3-2026.401872954", { fav:"DET", line:7 });
   await put("lg.omw.fix.push1", true);
+}
+// One time data fix: the week 16 Chargers game is a push at 10 in OMWC. The league's
+// saved spread was wiped and re-pinned from an in-game number after kickoff.
+async function restoreLacPush() {
+  if (S.demo || !S.ok) return;
+  const lg = S.state.lg || {}, omw = lg.omw || {}, ch = lg.chandni || {};
+  if ((omw.fix || {}).lac10) return;
+  const wk = "w16-2026";
+  const res = (omw.res || {})[wk] || {};
+  const gid = Object.keys(res).find(function(id){ return res[id].home === "LAC" || res[id].away === "LAC"; });
+  if (!gid) return;                                   // not graded yet, try again next load
+  const r = res[gid];
+  const good = ((ch.res || {})[wk] || {})[gid];       // Chandni kept the right number
+  const fav = (good && good.line === 10) ? good.fav : r.fav;
+  if (!fav || r.hs == null || r.as == null) return;
+  const gr = gradeScore(r.home, r.away, r.hs, r.as, fav, 10);
+  if (!gr) return;
+  const ok = await put("lg.omw.res." + wk + "." + gid, Object.assign({}, r, { fav:fav, line:10, ats:gr.ats, su:gr.su, fixed:true }));
+  if (!ok) return;
+  await put("lines." + wk + "." + gid, { fav:fav, line:10 });
+  await put("lg.omw.lines." + wk + "." + gid, { fav:fav, line:10 });
+  await put("lg.omw.fix.lac10", true);
 }
 // Past weeks: record the tiebreaker game's total so ties for the crown can be broken.
 async function fillTbTotals() {
@@ -863,7 +918,7 @@ async function repairArchive() {
         const a = c.competitors.find(function(x){ return x.homeAway === "away"; });
         score[ev.id] = { home:h.team.abbreviation, away:a.team.abbreviation, hs:Number(h.score), as:Number(a.score) };
       });
-      const saved = (LGS().lines || {})[wk] || {};
+      const saved = savedLines(wk);
       let allGood = true;
       for (const gid of Object.keys(res[wk])) {
         const r0 = res[wk][gid], sc = score[gid];
@@ -1478,8 +1533,10 @@ function picksView(me) {
     const lockBtn = isLock
       ? '<button class="mlock on" onclick="setLock(\''+g.id+'\')">★ MORTAL LOCK · 2 PTS</button>'
       : (canLock ? '<button class="mlock" onclick="setLock(\''+g.id+'\')">☆ MORTAL LOCK</button>' : '');
+    const wasAuto = !!autoOf(me.id)[g.id];
     return '<div class="plates"><div class="pkick">'+kickText(g.kick).toUpperCase()+
-      (g.done?" · "+g.as+"-"+g.hs+" FINAL":g.state!=="pre"?" · LIVE":(shut&&!lockedIn?" · LOCKED":""))+'</div>'+
+      (g.done?" · "+g.as+"-"+g.hs+" FINAL":g.state!=="pre"?" · LIVE":(shut&&!lockedIn?" · LOCKED":""))+
+      (wasAuto?' · <span style="color:var(--loss)">AUTO PICK</span>':'')+'</div>'+
       '<div class="bug" id="bug-'+g.id+'">'+side(g.away,"AWAY")+
       '<div class="pmid">'+(g.line==null
         ? '<b style="font-size:11px">NO</b><span>LINE</span>'
@@ -1495,7 +1552,8 @@ function picksView(me) {
       ? '<div class="flag"><b>The Wendell Rule is live</b><br>You touched an opener, so you are in for $'+FEE_OF()+' whether or not you finish the card. Pay Corey.</div>'
       : '<div class="card" style="padding:12px 14px"><b style="font-size:13.5px">No pick, no fee</b><br><span style="font-size:12.5px;color:var(--muted)">Touch either opener and Rule 7 puts you in for the full $'+FEE_OF()+', finished card or not.</span></div>')+
     (rows || '<div class="note">ESPN has not posted lines for this week yet. They usually land a few days out.</div>')+
-    '<div class="note">One mortal lock per week. Right and it counts double. Wrong and it counts nothing.'+
+    '<div class="note">Miss a game and you get the favorite at kickoff. '+
+      'One mortal lock per week. Right and it counts double. Wrong and it counts nothing.'+
       (anyAts ? ' The record under each logo is that team against the spread this season.' : '')+'</div>'+
     (tbGame() ? '<div class="card" style="padding:13px 14px;margin-top:2px">'+
       '<div style="font-size:9.5px;letter-spacing:1.8px;font-weight:800;color:var(--muted)">TIEBREAKER</div>'+
@@ -1726,13 +1784,15 @@ function reveal(me) {
       const r = graded(g);
       const ml = mlockOf(x.m.id) === g.id;
       const inLockOff = ml && loGames[g.id];
+      const auto = !!autoOf(x.m.id)[g.id];
       const push = r && r.ats === "PUSH";
       const right = r && !push && r.ats === p, wrong = r && !push && r.ats !== p;
       const theirs = cmp ? picksOf(cmp.m.id)[g.id] : null;
       const differs = cmp && !isCmp && theirs && theirs !== p;
       const agrees  = cmp && !isCmp && theirs && theirs === p;
       return '<div class="gcell pick'+(right?" right":"")+(wrong?" wrong":"")+(push?" push":"")+
-        (differs?" differs":"")+(agrees?" agrees":"")+'" style="'+tint(p)+";--full:"+col(p)+'">'+
+        (differs?" differs":"")+(agrees?" agrees":"")+(auto?" auto":"")+'" style="'+tint(p)+";--full:"+col(p)+'"'+
+        (auto?' title="No pick made. Favorite assigned at kickoff."':'')+'>'+
         '<b class="pab">'+p+'</b>'+
         (ml?'<i class="mlk'+(inLockOff?" lo":"")+'">'+(inLockOff?'LOCK OFF':'LOCK')+'</i>':'')+
 '</div>';
@@ -2027,6 +2087,7 @@ window.setLock = async function(gid){
   if (lockOf(S.me)) return;
   const gg = S.games.find(function(x){ return x.id === gid; });
   if (gg && pickLocked(gg)) return;
+  if (!picksOf(S.me)[gid]) return say("Pick a side first");
   const cur = mlockOf(S.me);
   // once your lock game kicks off, the lock is set for the week: no moving it, no dropping it
   const curG = cur && S.games.find(function(x){ return x.id === cur; });
@@ -2291,10 +2352,11 @@ window.setCmp = function(id){ S.cmp = (id && S.cmp === id) ? "" : id; render(); 
   await loadState();
   applyLines();
   await fillLines();
+  await autoPicks();
   await archive();
   S.ready = true;
   render();
-  restoreLocks().then(restorePushes).then(repairArchive).then(fillTbTotals).then(function(){ S.champs = null; render(); });
+  restoreLocks().then(restorePushes).then(restoreLacPush).then(repairArchive).then(fillTbTotals).then(function(){ S.champs = null; render(); });
   // the board syncs often, ESPN gets left alone unless a game is running
   let lastGames = Date.now();
   let lastSig = "";
@@ -2310,6 +2372,7 @@ window.setCmp = function(id){ S.cmp = (id && S.cmp === id) ? "" : id; render(); 
     await Promise.all(jobs);
     applyLines();
     await fillLines();
+    await autoPicks();
     await archive();
     // only redraw when something actually changed, so images are not torn down every 30s
     const sig = JSON.stringify([S.state, S.games, S.games.filter(kicked).length, S.games.filter(lineFrozen).length]);
