@@ -858,10 +858,16 @@ async function restoreLacPush() {
   if (S.demo || !S.ok) return;
   const lg = S.state.lg || {}, omw = lg.omw || {}, ch = lg.chandni || {};
   if ((omw.fix || {}).lac10) return;
-  const wk = "w16-2026";
-  const res = (omw.res || {})[wk] || {};
-  const gid = Object.keys(res).find(function(id){ return res[id].home === "LAC" || res[id].away === "LAC"; });
+  // the Dec 17 to 21 slate is week 15 by ESPN's count; check 16 too in case
+  let wk = null, gid = null;
+  ["w15-2026", "w16-2026"].forEach(function(w){
+    if (gid) return;
+    const rr = (omw.res || {})[w] || {};
+    const id = Object.keys(rr).find(function(id){ return rr[id].home === "LAC" || rr[id].away === "LAC"; });
+    if (id) { wk = w; gid = id; }
+  });
   if (!gid) return;                                   // not graded yet, try again next load
+  const res = omw.res[wk];
   const r = res[gid];
   const good = ((ch.res || {})[wk] || {})[gid];       // Chandni kept the right number
   const fav = (good && good.line === 10) ? good.fav : r.fav;
